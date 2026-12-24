@@ -1,0 +1,10 @@
+{
+  "model": "logistic_regression",
+  "params": {
+    "C": 10.0
+  },
+  "cv_roc_auc": 0.8458549861893534,
+  "test_roc_auc": 0.8411558035598958,
+  "test_accuracy": 0.8055358410220014,
+  "test_f1_churn": 0.6040462427745664
+}

@@ -1,4 +1,4 @@
-pandas
-numpy
-scikit-learn
-joblib
+-r requirements-api.txt
+mlflow==3.19.0
+httpx==0.29.0
+pytest==9.2.0

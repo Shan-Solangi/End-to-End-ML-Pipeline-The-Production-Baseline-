@@ -1,44 +1,82 @@
-📊 End-to-End Customer Churn ML Pipeline
-A production-ready, end-to-end machine learning repository designed to predict customer churn. This project encapsulates the entire feature engineering, data preprocessing, and modeling workflow into a single, reusable Scikit-learn Pipeline API object, optimized via GridSearchCV to prevent data leakage during hyperparameter tuning.
+# Customer Churn ML Pipeline
 
-🏗️ Pipeline Architecture & Outputs
-The project separates source logic from generated evaluation assets to maintain a clean workspace footprint:
+Predicts which telecom customers are likely to leave, from raw CSV to a tested API.
 
-Plaintext
-├── src/
-│   └── train.py                     # Execution script for preprocessing, tuning, and evaluation
-├── models/
-│   └── best_pipeline.joblib          # Fully serialized production-ready artifact (Transformer + Model)
-└── reports/
-    ├── metrics.json                 # Optimal hyperparameters, Test Accuracy, and ROC-AUC scores
-    └── classification_report.txt    # Per-class Precision, Recall, and F1-score breakdowns
-🛠️ Developer Note: For complete, deep-dive architectural documentation detailing the code implementation and engineering decisions, please read the docs/DEVELOPER_GUIDE.md.
+- **Training:** scikit-learn pipelines compare Logistic Regression and Random Forest with 5-fold cross-validation
+- **Tracking:** MLflow records the parameters, metrics and report for each model
+- **Serving:** FastAPI validates each request and returns a churn probability
+- **Delivery:** Docker image, plus automated tests on every push
 
-🚀 Quick Start
-Follow these steps to set up your environment, execute the pipeline optimization, and export the production model.
+## Results
 
-1. Environment Setup
-Clone this repository and isolate your dependencies inside a clean virtual environment:
+Measured on a 20% test set (1,409 customers) that was not used for training or model selection.
 
-Bash
-# Clone the repository
-git clone https://github.com/your-username/customer-churn-pipeline.git
-cd customer-churn-pipeline
+| Model | Cross-validation ROC-AUC | Test ROC-AUC | Test accuracy |
+|---|---|---|---|
+| **Logistic Regression (selected)** | **0.846** | **0.841** | **80.6%** |
+| Random Forest | 0.844 | 0.839 | 80.0% |
 
-# Create and activate a virtual environment
-python -bin venv venv
-source venv/bin/activate  # On Windows use: venv\Scripts\activate
+About 73% of customers in this data stay, so ROC-AUC is a better guide than accuracy alone.
 
-# Install required packages
+## Quick start
+
+```bash
+git clone https://github.com/Shan-Solangi/End-to-End-ML-Pipeline-The-Production-Baseline-.git
+cd End-to-End-ML-Pipeline-The-Production-Baseline-
+python -m venv venv
+source venv/bin/activate      # Windows: venv\Scripts\activate
 pip install -r requirements.txt
-2. Run the Pipeline Execution
-Execute the automated training script. This script handles data loading, scales numerical features, encodes categorical values, performs a grid search across multiple algorithms (e.g., Logistic Regression, Random Forest), and evaluates the champion model:
+```
 
-Bash
-python src/train.py
-🔑 Key Features Demonstrated
-Data Leakage Prevention: Preprocessing transformers (scaling and encoding matrices) are bound directly within the Cross-Validation loop via Scikit-learn's Pipeline API.
+**Run the API** with the included model, then open http://localhost:8000/docs
 
-Automated Optimization: Executes a GridSearchCV sweep across distinct hyperparameter combinations to locate the optimal trade-off between bias and variance.
+```bash
+uvicorn app:app --reload
+```
 
-Production Deployment Ready: The final exported .joblib file requires no external data manipulation steps. Passing a raw, unstructured dictionary or JSON payload directly into pipeline.predict() handles all data transformations seamlessly upstream.
+**Retrain and compare the runs** at http://localhost:5000
+
+```bash
+python train.py
+mlflow ui --backend-store-uri sqlite:///mlflow.db
+```
+
+**Use Docker**
+
+```bash
+docker build -t churn-api .
+docker run -p 8000:8000 churn-api
+```
+
+**Run the tests**
+
+```bash
+pytest
+```
+
+## API
+
+`POST /predict` takes one customer. A full example is filled in at `/docs`. It returns:
+
+```json
+{ "churn": true, "churn_probability": 0.7672 }
+```
+
+`GET /health` returns `{"status": "ok"}`.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `train.py` | Prepares data, tunes both models, logs to MLflow and saves the best one |
+| `app.py` | FastAPI service |
+| `predict.py` | Quick check from the command line |
+| `test_api.py` | API tests |
+| `best_pipeline.joblib` | Saved preprocessing and model |
+| `metrics.json` | Scores for the saved model |
+
+Data: IBM Telco Customer Churn sample dataset (7,043 customers).
+
+## Author
+
+Shan Ali · [LinkedIn](https://www.linkedin.com/in/itxme-shan-ali) · shanalisolangipk@gmail.com

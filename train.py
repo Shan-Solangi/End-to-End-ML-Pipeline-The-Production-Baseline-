@@ -1,136 +1,117 @@
+"""Train the churn model, track every candidate in MLflow and save the best one."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
 import joblib
+import mlflow
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, classification_report, roc_auc_score
+from sklearn.metrics import accuracy_score, classification_report, f1_score, roc_auc_score
 from sklearn.model_selection import GridSearchCV, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+BASE_DIR = Path(__file__).resolve().parent
+DATA_PATH = BASE_DIR / "Telco-Customer-Churn.csv"
+MODEL_PATH = BASE_DIR / "best_pipeline.joblib"
+METRICS_PATH = BASE_DIR / "metrics.json"
+TRACKING_URI = f"sqlite:///{(BASE_DIR / 'mlflow.db').as_posix()}"
+EXPERIMENT = "customer-churn"
 
-DATA_PATH = Path(__file__).resolve().parents[1] / "Dataset" / "Telco-Customer-Churn.csv"
-MODEL_DIR = Path(__file__).resolve().parents[1] / "models"
-REPORT_DIR = Path(__file__).resolve().parents[1] / "reports"
+NUMERIC = ["SeniorCitizen", "tenure", "MonthlyCharges", "TotalCharges"]
+
+CANDIDATES = {
+    "logistic_regression": (
+        LogisticRegression(max_iter=2000),
+        {"model__C": [0.1, 1.0, 10.0]},
+    ),
+    "random_forest": (
+        RandomForestClassifier(random_state=42),
+        {
+            "model__n_estimators": [200],
+            "model__max_depth": [10, 20],
+            "model__min_samples_split": [2, 5],
+        },
+    ),
+}
 
 
-def load_data() -> pd.DataFrame:
-    df = pd.read_csv(DATA_PATH)
+def load_data(path: Path = DATA_PATH) -> tuple[pd.DataFrame, pd.Series]:
+    df = pd.read_csv(path)
+    # New customers have a blank TotalCharges; it becomes NaN and is imputed later.
     df["TotalCharges"] = pd.to_numeric(df["TotalCharges"], errors="coerce")
-    df = df.drop(columns=["customerID"])
-    df["Churn"] = df["Churn"].map({"Yes": 1, "No": 0})
-    return df
+    y = df["Churn"].map({"Yes": 1, "No": 0})
+    return df.drop(columns=["customerID", "Churn"]), y
 
 
-def build_preprocessor(features: pd.DataFrame) -> ColumnTransformer:
-    categorical_features = features.select_dtypes(include=["object"]).columns
-    numeric_features = features.select_dtypes(exclude=["object"]).columns
-
-    numeric_pipeline = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", StandardScaler()),
+def build_pipeline(model, features: pd.DataFrame) -> Pipeline:
+    categorical = [c for c in features.columns if c not in NUMERIC]
+    numeric_steps = Pipeline(
+        [("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]
+    )
+    preprocessor = ColumnTransformer(
+        [
+            ("num", numeric_steps, NUMERIC),
+            ("cat", OneHotEncoder(handle_unknown="ignore"), categorical),
         ]
     )
-    categorical_pipeline = Pipeline(
-        steps=[
-            ("imputer", SimpleImputer(strategy="most_frequent")),
-            ("onehot", OneHotEncoder(handle_unknown="ignore")),
-        ]
-    )
-
-    return ColumnTransformer(
-        transformers=[
-            ("num", numeric_pipeline, numeric_features),
-            ("cat", categorical_pipeline, categorical_features),
-        ]
-    )
+    return Pipeline([("preprocessor", preprocessor), ("model", model)])
 
 
-def train_model() -> tuple[Pipeline, dict, str]:
-    df = load_data()
-    X = df.drop(columns=["Churn"])
-    y = df["Churn"]
-
-    preprocessor = build_preprocessor(X)
-
+def main() -> None:
+    X, y = load_data()
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
 
-    pipeline = Pipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("model", LogisticRegression(max_iter=1000)),
-        ]
-    )
+    mlflow.set_tracking_uri(TRACKING_URI)
+    mlflow.set_experiment(EXPERIMENT)
 
-    param_grid = [
-        {
-            "model": [LogisticRegression(max_iter=1000, solver="liblinear")],
-            "model__C": [0.1, 1.0, 10.0],
-            "model__penalty": ["l1", "l2"],
-        },
-        {
-            "model": [RandomForestClassifier(random_state=42)],
-            "model__n_estimators": [200, 500],
-            "model__max_depth": [None, 10, 20],
-            "model__min_samples_split": [2, 5],
-        },
-    ]
+    best = None
+    for name, (model, grid) in CANDIDATES.items():
+        with mlflow.start_run(run_name=name):
+            search = GridSearchCV(
+                build_pipeline(model, X), grid, scoring="roc_auc", cv=5, n_jobs=-1
+            )
+            search.fit(X_train, y_train)
+            proba = search.predict_proba(X_test)[:, 1]
+            pred = search.predict(X_test)
+            metrics = {
+                "cv_roc_auc": float(search.best_score_),
+                "test_roc_auc": float(roc_auc_score(y_test, proba)),
+                "test_accuracy": float(accuracy_score(y_test, pred)),
+                "test_f1_churn": float(f1_score(y_test, pred)),
+            }
+            params = {k.removeprefix("model__"): v for k, v in search.best_params_.items()}
+            mlflow.log_params({"model_type": name, **params})
+            mlflow.log_metrics(metrics)
+            mlflow.log_text(classification_report(y_test, pred), "classification_report.txt")
+            print(f"{name}: {metrics}")
 
-    search = GridSearchCV(
-        pipeline,
-        param_grid=param_grid,
-        scoring="roc_auc",
-        cv=5,
-        n_jobs=-1,
-        verbose=1,
-    )
-    search.fit(X_train, y_train)
+            # The winner is chosen on cross-validation, so the test set stays unseen.
+            if best is None or metrics["cv_roc_auc"] > best["metrics"]["cv_roc_auc"]:
+                best = {
+                    "name": name,
+                    "params": params,
+                    "metrics": metrics,
+                    "model": search.best_estimator_,
+                    "run_id": mlflow.active_run().info.run_id,
+                }
 
-    best_model = search.best_estimator_
-    y_pred = best_model.predict(X_test)
-    y_proba = best_model.predict_proba(X_test)[:, 1]
+    joblib.dump(best["model"], MODEL_PATH)
+    summary = {"model": best["name"], "params": best["params"], **best["metrics"]}
+    METRICS_PATH.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    best_params = dict(search.best_params_)
-    model_param = best_params.pop("model", None)
-    if model_param is not None:
-        best_params["model"] = model_param.__class__.__name__
+    with mlflow.start_run(run_id=best["run_id"]):
+        mlflow.set_tag("selected", "true")
+        mlflow.log_artifact(str(MODEL_PATH), artifact_path="model")
 
-    metrics = {
-        "best_params": best_params,
-        "roc_auc": float(roc_auc_score(y_test, y_proba)),
-        "accuracy": float(accuracy_score(y_test, y_pred)),
-    }
-    report = classification_report(y_test, y_pred)
-
-    return best_model, metrics, report
-
-
-def save_outputs(best_model: Pipeline, metrics: dict, report: str) -> None:
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
-
-    joblib.dump(best_model, MODEL_DIR / "best_pipeline.joblib")
-    (REPORT_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    (REPORT_DIR / "classification_report.txt").write_text(report, encoding="utf-8")
-
-
-def main() -> None:
-    best_model, metrics, report = train_model()
-    save_outputs(best_model, metrics, report)
-
-    print("Best parameters:", metrics["best_params"])
-    print("ROC-AUC:", metrics["roc_auc"])
-    print("Accuracy:", metrics["accuracy"])
-    print(report)
+    print(f"Saved {best['name']} to {MODEL_PATH.name}")
 
 
 if __name__ == "__main__":
